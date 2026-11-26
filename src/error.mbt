@@ -1,4 +1,5 @@
 ///|
+#derive(Eq, Hash)
 pub(all) suberror MetisError {
   Input
   Memory
@@ -7,7 +8,7 @@ pub(all) suberror MetisError {
   InvalidMesh
   InvalidOptions
   UnsupportedIndexWidth
-} derive(Eq, Hash)
+}
 
 ///|
 fn raise_status(status : Int32) -> Unit raise MetisError {

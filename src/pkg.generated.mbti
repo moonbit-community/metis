@@ -29,6 +29,7 @@ pub fn part_mesh_nodal(Mesh, Int32, options? : Options, target_partition_weights
 pub fn version() -> (Int32, Int32, Int32)
 
 // Errors
+#derive(Eq, Hash)
 pub(all) suberror MetisError {
   Input
   Memory
@@ -37,7 +38,7 @@ pub(all) suberror MetisError {
   InvalidMesh
   InvalidOptions
   UnsupportedIndexWidth
-} derive(Eq, Hash)
+}
 pub fn MetisError::equal(Self, Self) -> Bool
 pub fn MetisError::hash(Self) -> Int32
 pub fn MetisError::hash_combine(Self, Hasher) -> Unit
