@@ -1,0 +1,475 @@
+----
+import {
+  "moonbitlang/core/async",
+  "moonbitlang/core/async/fs",
+  "moonbitlang/core/async/http",
+  "moonbitlang/core/async/process",
+  "moonbitlang/core/env",
+  "moonbitlang/core/path",
+  "moonbitlang/core/string",
+}
+----
+
+///|
+let metis_rev : String = "dfded64f24664caa8809cacf416d378112e8867f"
+
+///|
+let gklib_rev : String = "e2856c2f595b153ca1ce9258c5301dbabc4f39f5"
+
+///|
+let prelude : String =
+  #|#if defined(_WIN32)
+  #|#define WIN32
+  #|#define MSC
+  #|#define _CRT_SECURE_NO_DEPRECATE
+  #|#define USE_GKREGEX
+  #|#ifndef __thread
+  #|#define __thread __declspec(thread)
+  #|#endif
+  #|#else
+  #|#define LINUX
+  #|#define _FILE_OFFSET_BITS 64
+  #|#define _POSIX_C_SOURCE 200809L
+  #|#define NDEBUG
+  #|#define NDEBUG2
+  #|#define HAVE_GETLINE
+  #|#endif
+  #|
+  #|#if defined(__APPLE__)
+  #|#define MACOS
+  #|#define HAVE_EXECINFO_H
+  #|#endif
+  #|
+  #|#if defined(__linux__)
+  #|#define HAVE_EXECINFO_H
+  #|#endif
+  #|
+
+///|
+priv struct Root {
+  prefix : String
+  path : String
+}
+
+///|
+priv struct Vendor {
+  target : String
+  roots : Array[Root]
+  include_dirs : Array[String]
+  copied : Map[String, Unit]
+  overrides : Map[String, String]
+  include_re : @string.Regex
+}
+
+///|
+fn join_path(base : String, part : String) -> String {
+  @path.Path(base).join(@path.Path(part)).to_string()
+}
+
+///|
+fn dirname(p : String) -> String {
+  @path.Path(p).dirname().to_string()
+}
+
+///|
+fn strip_trailing_sep(p : String) -> String {
+  let mut end = p.length()
+  while end > 1 && (p[end - 1] == '/' || p[end - 1] == '\\') {
+    end -= 1
+  }
+  p[:end].to_owned()
+}
+
+///|
+fn relative_inside(resolved : String, root_path : String) -> String? {
+  let root_clean = strip_trailing_sep(root_path)
+  let prefix_slash = root_clean + "/"
+  let prefix_backslash = root_clean + "\\"
+  if resolved.has_prefix(prefix_slash) {
+    Some(resolved[prefix_slash.length():].to_owned())
+  } else if resolved.has_prefix(prefix_backslash) {
+    Some(resolved[prefix_backslash.length():].to_owned())
+  } else {
+    None
+  }
+}
+
+///|
+fn decode_utf8_ignore(bytes : Bytes) -> String {
+  let buf = StringBuilder()
+  let len = bytes.length()
+  let mut i = 0
+  while i < len {
+    let b0 = bytes[i].to_int()
+    if b0 < 0x80 {
+      if b0 == 0x0D {
+        if i + 1 < len && bytes[i + 1].to_int() == 0x0A {
+          i += 1
+        }
+        buf.write_char('\n')
+      } else {
+        buf.write_char(b0.unsafe_to_char())
+      }
+      i += 1
+    } else if b0 >= 0xC2 && b0 <= 0xDF && i + 1 < len {
+      let b1 = bytes[i + 1].to_int()
+      if (b1 & 0xC0) == 0x80 {
+        let cp = ((b0 & 0x1F) << 6) | (b1 & 0x3F)
+        buf.write_char(cp.unsafe_to_char())
+        i += 2
+      } else {
+        i += 1
+      }
+    } else if b0 >= 0xE0 && b0 <= 0xEF && i + 2 < len {
+      let b1 = bytes[i + 1].to_int()
+      let b2 = bytes[i + 2].to_int()
+      let valid_b1 = if b0 == 0xE0 {
+        b1 >= 0xA0 && b1 <= 0xBF
+      } else if b0 == 0xED {
+        b1 >= 0x80 && b1 <= 0x9F
+      } else {
+        b1 >= 0x80 && b1 <= 0xBF
+      }
+      if valid_b1 && (b2 & 0xC0) == 0x80 {
+        let cp = ((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F)
+        buf.write_char(cp.unsafe_to_char())
+        i += 3
+      } else {
+        i += 1
+      }
+    } else if b0 >= 0xF0 && b0 <= 0xF4 && i + 3 < len {
+      let b1 = bytes[i + 1].to_int()
+      let b2 = bytes[i + 2].to_int()
+      let b3 = bytes[i + 3].to_int()
+      let valid_b1 = if b0 == 0xF0 {
+        b1 >= 0x90 && b1 <= 0xBF
+      } else if b0 == 0xF4 {
+        b1 >= 0x80 && b1 <= 0x8F
+      } else {
+        b1 >= 0x80 && b1 <= 0xBF
+      }
+      if valid_b1 && (b2 & 0xC0) == 0x80 && (b3 & 0xC0) == 0x80 {
+        let cp = ((b0 & 0x07) << 18) |
+          ((b1 & 0x3F) << 12) |
+          ((b2 & 0x3F) << 6) |
+          (b3 & 0x3F)
+        buf.write_char(cp.unsafe_to_char())
+        i += 4
+      } else {
+        i += 1
+      }
+    } else {
+      i += 1
+    }
+  }
+  buf.to_string()
+}
+
+///|
+fn Vendor::new(
+  target : String,
+  roots : Array[Root],
+  include_dirs : Array[String],
+) -> Vendor raise {
+  {
+    target,
+    roots,
+    include_dirs,
+    copied: {},
+    overrides: {},
+    include_re: @string.Regex(
+      "#([ \\t\\r\\n\\f\\v]*)include[ \\t\\r\\n\\f\\v]+[<\"]([^\\n>\"]*)[>\"]",
+    ),
+  }
+}
+
+///|
+fn Vendor::root_and_rel(self : Vendor, resolved : String) -> (Root, String)? {
+  for root in self.roots {
+    match relative_inside(resolved, root.path) {
+      Some(rel) => return Some((root, rel))
+      None => continue
+    }
+  }
+  None
+}
+
+///|
+fn Vendor::mangled(self : Vendor, resolved : String) -> String raise {
+  guard self.root_and_rel(resolved) is Some((root, rel)) else {
+    fail("\{resolved} is outside configured roots")
+  }
+  let parts : Array[String] = [root.prefix]
+  for seg in rel.split("/") {
+    for sub in seg.split("\\") {
+      if !sub.is_empty() {
+        parts.push(sub.to_owned())
+      }
+    }
+  }
+  parts.join("#")
+}
+
+///|
+async fn Vendor::resolve_include(
+  self : Vendor,
+  current : String,
+  header : String,
+) -> String? {
+  let candidates : Array[String] = [dirname(current)]
+  for dir in self.include_dirs {
+    candidates.push(dir)
+  }
+  for dir in candidates {
+    let candidate = join_path(dir, header)
+    if @fs.exists(candidate) && @fs.kind(candidate) == Regular {
+      let resolved = @fs.realpath(candidate)
+      if self.root_and_rel(resolved) is Some(_) {
+        return Some(resolved)
+      }
+    }
+  }
+  None
+}
+
+///|
+async fn Vendor::rewrite_includes(
+  self : Vendor,
+  current : String,
+  content : String,
+) -> String {
+  let out = StringBuilder()
+  let mut remaining : StringView = content
+  while self.include_re.execute(remaining) is Some(m) {
+    out.write_view(m.before())
+    let indent = m.group(1).unwrap()
+    let header = m.group(2).unwrap().to_owned()
+    match self.resolve_include(current, header) {
+      Some(resolved) => {
+        self.copy(resolved, add_prelude=false)
+        out.write_string("#\{indent}include \"\{self.mangled(resolved)}\"")
+      }
+      None => out.write_view(m.content())
+    }
+    remaining = m.after()
+  }
+  out.write_view(remaining)
+  out.to_string()
+}
+
+///|
+async fn Vendor::copy(
+  self : Vendor,
+  path : String,
+  add_prelude~ : Bool = true,
+  condition~ : String? = None,
+) -> Unit {
+  let resolved = @fs.realpath(path)
+  let target_name = self.mangled(resolved)
+  if self.copied.contains(target_name) {
+    return
+  }
+  self.copied[target_name] = ()
+
+  let raw_content = match self.overrides.get(resolved) {
+    Some(text) => text
+    None => decode_utf8_ignore(@fs.read_binary(resolved))
+  }
+  let mut content = self.rewrite_includes(resolved, raw_content)
+  if add_prelude && resolved.has_suffix(".c") {
+    content = prelude + "\n" + content
+  }
+  if condition is Some(cond) {
+    content = "#if \{cond}\n\{content}\n#endif\n"
+  }
+  @fs.write_text(
+    join_path(self.target, target_name),
+    content,
+    create_mode=CreateOrTruncate,
+  )
+}
+
+///|
+async fn download_url(url : String, dest : String) -> Unit {
+  let mut current_url = url
+  for _ in 0..<10 {
+    let (resp, body) = @http.get(current_url)
+    if resp.code >= 200 && resp.code < 300 {
+      @fs.write_binary(dest, body.binary(), create_mode=CreateOrTruncate)
+      return
+    } else if resp.code == 301 ||
+      resp.code == 302 ||
+      resp.code == 303 ||
+      resp.code == 307 ||
+      resp.code == 308 {
+      guard resp.headers.get(@http.CaseInsensitiveString("location"))
+        is Some(loc) else {
+        fail("redirect without Location header for \{current_url}")
+      }
+      current_url = loc
+    } else {
+      fail("HTTP \{resp.code} \{resp.reason} downloading \{current_url}")
+    }
+  }
+  fail("too many redirects downloading \{url}")
+}
+
+///|
+async fn download_archive(
+  owner : String,
+  repo : String,
+  rev : String,
+  prepare : String,
+) -> String {
+  let archive = join_path(prepare, "\{repo}-\{rev}.tar.gz")
+  if !@fs.exists(archive) {
+    let url = "https://github.com/\{owner}/\{repo}/archive/\{rev}.tar.gz"
+    download_url(url, archive)
+  }
+  let extract_dir = join_path(prepare, "\{repo}-\{rev}")
+  if !@fs.exists(extract_dir) {
+    @process.run("tar", ["-xzf", archive, "-C", prepare], accepted_exit_code=code => {
+      code == 0
+    })
+    |> ignore
+    if !@fs.exists(extract_dir) {
+      let entries = @fs.readdir(prepare, sort=true)
+      let prefix = repo + "-"
+      let mut found : String? = None
+      for name in entries {
+        if name.has_prefix(prefix) {
+          let full = join_path(prepare, name)
+          if @fs.kind(full) == Directory {
+            found = Some(full)
+            break
+          }
+        }
+      }
+      match found {
+        Some(extracted) => @fs.rename(extracted, extract_dir)
+        None => fail("failed to locate extracted directory for \{repo}-\{rev}")
+      }
+    }
+  }
+  @fs.realpath(extract_dir)
+}
+
+///|
+async fn clean_generated(src : String) -> Unit {
+  for name in @fs.readdir(src) {
+    if name.has_prefix("metis#") || name.has_prefix("gklib#") {
+      @fs.remove(join_path(src, name))
+    }
+  }
+}
+
+///|
+async fn update_moon_pkg(src : String, generated_stubs : Array[String]) -> Unit {
+  let moon_pkg = join_path(src, "moon.pkg")
+  let content = @fs.read_text(moon_pkg)
+  generated_stubs.sort_by((a, b) => a.lexical_compare(b))
+  let lines : Array[String] = ["    \"wrapper.c\""]
+  for stub in generated_stubs {
+    lines.push("    \"\{stub}\"")
+  }
+  let replacement = "\"native-stub\": [\n" + lines.join(",\n") + ",\n  ]"
+  guard content.find("\"native-stub\":") is Some(start) else {
+    fail("could not find \"native-stub\" in \{moon_pkg}")
+  }
+  let after_key : StringView = content[start:]
+  guard after_key.find("]") is Some(rel_end) else {
+    fail("could not find closing bracket for \"native-stub\" in \{moon_pkg}")
+  }
+  let end = start + rel_end + 1
+  let updated = content[:start].to_owned() +
+    replacement +
+    content[end:].to_owned()
+  @fs.write_text(moon_pkg, updated, create_mode=CreateOrTruncate)
+}
+
+///|
+async fn find_repo_root() -> String {
+  let start = match @env.current_dir() {
+    Some(dir) => dir
+    None => "."
+  }
+  let mut dir = @fs.realpath(start)
+  while true {
+    if @fs.exists(join_path(dir, "moon.mod")) &&
+      @fs.exists(join_path(join_path(dir, "src"), "moon.pkg")) {
+      return dir
+    }
+    let parent = dirname(dir)
+    if parent == dir {
+      fail(
+        "could not locate repository root containing moon.mod and src/moon.pkg",
+      )
+    }
+    dir = parent
+  }
+  dir
+}
+
+///|
+fn main {
+  let repo = find_repo_root()
+  let src = join_path(repo, "src")
+  let prepare = join_path(repo, ".prepare")
+  @fs.mkdir(prepare, recursive=true, allow_existing=true)
+  @fs.mkdir(src, recursive=true, allow_existing=true)
+  clean_generated(src)
+
+  let metis = download_archive("KarypisLab", "METIS", metis_rev, prepare)
+  let gklib = download_archive("KarypisLab", "GKlib", gklib_rev, prepare)
+
+  let roots : Array[Root] = [
+    { prefix: "metis", path: metis, },
+    { prefix: "gklib", path: gklib, },
+  ]
+  let include_dirs : Array[String] = [
+    join_path(metis, "include"),
+    join_path(metis, "libmetis"),
+    join_path(gklib, "include"),
+    join_path(join_path(gklib, "include"), "win32"),
+  ]
+  let vendor = Vendor::new(src, roots, include_dirs)
+
+  let metis_header_path = @fs.realpath(
+    join_path(join_path(metis, "include"), "metis.h"),
+  )
+  let metis_header = decode_utf8_ignore(@fs.read_binary(metis_header_path))
+  vendor.overrides[metis_header_path] = "#define IDXTYPEWIDTH 32\n#define REALTYPEWIDTH 32\n" +
+    metis_header
+
+  let gklib_src = join_path(gklib, "src")
+  let gklib_entries = @fs.readdir(gklib_src)
+  gklib_entries.sort_by((a, b) => a.lexical_compare(b))
+  for name in gklib_entries {
+    if name.has_suffix(".c") {
+      vendor.copy(join_path(gklib_src, name))
+    }
+  }
+
+  let win_adapt = join_path(join_path(gklib_src, "win32"), "adapt.c")
+  if @fs.exists(win_adapt) {
+    vendor.copy(win_adapt, condition=Some("defined(_WIN32)"))
+  }
+
+  let metis_src = join_path(metis, "libmetis")
+  let metis_entries = @fs.readdir(metis_src)
+  metis_entries.sort_by((a, b) => a.lexical_compare(b))
+  for name in metis_entries {
+    if name.has_suffix(".c") {
+      vendor.copy(join_path(metis_src, name))
+    }
+  }
+
+  let generated_stubs : Array[String] = []
+  for name in @fs.readdir(src) {
+    if name.has_suffix(".c") &&
+      (name.has_prefix("metis#") || name.has_prefix("gklib#")) {
+      generated_stubs.push(name)
+    }
+  }
+  update_moon_pkg(src, generated_stubs)
+}
