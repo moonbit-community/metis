@@ -31,7 +31,9 @@ jobs:
 
       - name: Check formatting
         shell: bash
-        run: moon fmt --check
+        run: |
+          moon fmt --check
+          moon fmt --check scripts/prepare.mbtx scripts/test.mbtx
 
       - name: Check all supported targets
         shell: bash
@@ -54,7 +56,7 @@ jobs:
       - name: Verify vendored sources are reproducible
         shell: bash
         run: |
-          python3 scripts/prepare.py
+          moon run --target native scripts/prepare.mbtx
           git diff --exit-code
 
   asan:
@@ -77,4 +79,4 @@ jobs:
 
       - name: Run ASan tests
         shell: bash
-        run: python3 scripts/test.py --asan
+        run: moon run --target native scripts/test.mbtx -- --asan

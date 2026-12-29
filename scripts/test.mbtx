@@ -1,0 +1,315 @@
+----
+import {
+  "moonbitlang/core/argparse",
+  "moonbitlang/core/async",
+  "moonbitlang/core/async/fs",
+  "moonbitlang/core/async/process",
+  "moonbitlang/core/async/stdio",
+  "moonbitlang/core/env",
+  "moonbitlang/core/json",
+  "moonbitlang/core/path",
+}
+----
+
+///|
+fn join_path(base : String, part : String) -> String {
+  @path.Path(base).join(@path.Path(part)).to_string()
+}
+
+///|
+fn dirname(p : String) -> String {
+  @path.Path(p).dirname().to_string()
+}
+
+///|
+async fn find_repo_root() -> String {
+  let start = match @env.current_dir() {
+    Some(dir) => dir
+    None => "."
+  }
+  let mut dir = @fs.realpath(start)
+  while true {
+    if @fs.exists(join_path(dir, "moon.mod")) &&
+      @fs.exists(join_path(join_path(dir, "src"), "moon.pkg")) {
+      return dir
+    }
+    let parent = dirname(dir)
+    if parent == dir {
+      fail(
+        "could not locate repository root containing moon.mod and src/moon.pkg",
+      )
+    }
+    dir = parent
+  }
+  dir
+}
+
+///|
+async fn is_executable_file(path : String) -> Bool {
+  (@fs.exists(path) && @fs.kind(path) == Regular && @fs.can_execute(path)) catch {
+    _ => false
+  }
+}
+
+///|
+async fn which(name : String) -> String? {
+  if name.contains("/") || name.contains("\\") {
+    if is_executable_file(name) {
+      return Some(name)
+    }
+    return None
+  }
+  guard @env.get_env_var("PATH") is Some(path_env) else { return None }
+  let delim = @path.delimiter.to_string()
+  for dir in path_env.split(delim) {
+    if dir.is_empty() {
+      continue
+    }
+    let candidate = join_path(dir.to_owned(), name)
+    if is_executable_file(candidate) {
+      return Some(candidate)
+    }
+  }
+  None
+}
+
+///|
+async fn is_darwin() -> Bool {
+  let res = @process.run("uname", ["-s"], stdout=Collect, stderr=Discard, accepted_exit_code=_ => {
+    true
+  }) catch {
+    _ => return false
+  }
+  if res.exit_code != 0 {
+    return false
+  }
+  let os = res.stdout_text() catch { _ => return false }
+  os.trim() == "Darwin"
+}
+
+///|
+async fn find_clang(darwin : Bool) -> String {
+  let candidates : Array[String] = []
+  if darwin {
+    if which("brew") is Some(brew) {
+      for name in ["llvm", "llvm@19", "llvm@18", "llvm@17"] {
+        let res = @process.run(
+          brew,
+          ["--prefix", name],
+          stdout=Collect,
+          stderr=Discard,
+          accepted_exit_code=_ => true,
+        )
+        if res.exit_code == 0 {
+          let prefix = res.stdout_text().trim().to_owned()
+          if !prefix.is_empty() {
+            candidates.push(join_path(join_path(prefix, "bin"), "clang"))
+          }
+        }
+      }
+    }
+  }
+  candidates.push("clang")
+  candidates.push("gcc")
+  candidates.push("cc")
+  for candidate in candidates {
+    if candidate.contains("/") {
+      if @fs.exists(candidate) {
+        return candidate
+      }
+    } else if which(candidate) is Some(resolved) {
+      return resolved
+    }
+  }
+  fail("no C compiler found")
+}
+
+///|
+async fn find_darwin_asan_runtime(clang : String) -> String? {
+  let res = @process.run(
+    clang,
+    ["--print-resource-dir"],
+    stdout=Collect,
+    stderr=Discard,
+    accepted_exit_code=_ => true,
+  ) catch {
+    _ => return find_darwin_asan_runtime_fallback(clang)
+  }
+  if res.exit_code == 0 {
+    let resource_dir = res.stdout_text().trim().to_owned()
+    if !resource_dir.is_empty() {
+      let candidate = join_path(
+        join_path(join_path(resource_dir, "lib"), "darwin"),
+        "libclang_rt.asan_osx_dynamic.dylib",
+      )
+      if @fs.exists(candidate) {
+        return Some(candidate)
+      }
+    }
+  }
+  find_darwin_asan_runtime_fallback(clang)
+}
+
+///|
+async fn find_darwin_asan_runtime_fallback(clang : String) -> String? {
+  let roots : Array[String] = [
+    dirname(dirname(clang)),
+    "/Applications/Xcode.app",
+    "/Library/Developer/CommandLineTools",
+  ]
+  for root in roots {
+    if !@fs.exists(root) {
+      continue
+    }
+    let res = @process.run(
+      "find",
+      [root, "-name", "libclang_rt.asan_osx_dynamic.dylib", "-print", "-quit"],
+      stdout=Collect,
+      stderr=Discard,
+      accepted_exit_code=_ => true,
+    ) catch {
+      _ => continue
+    }
+    let found = (res.stdout_text() catch { _ => "" }).trim().to_owned()
+    if !found.is_empty() {
+      return Some(found)
+    }
+  }
+  None
+}
+
+///|
+async fn patch_native_link(moon_pkg : String, compiler : String) -> String {
+  let original = @fs.read_text(moon_pkg)
+  let native_obj = @json.Json::object({
+    "cc": @json.Json::string(compiler),
+    "stub-cc": @json.Json::string(compiler),
+  })
+  let link_json = @json.Json::object({ "native": native_obj }).stringify()
+  let line = "  link: \{link_json},\n"
+  let marker = "options(\n"
+  guard original.find(marker) is Some(pos) else {
+    fail("could not find 'options(' header in \{moon_pkg}")
+  }
+  let insert_at = pos + marker.length()
+  let patched = original[:insert_at].to_owned() +
+    line +
+    original[insert_at:].to_owned()
+  @fs.write_text(moon_pkg, patched, create_mode=CreateOrTruncate)
+  original
+}
+
+///|
+async fn write_asan_wrapper(compiler : String, directory : String) -> String {
+  let wrapper = join_path(directory, "cc-asan.sh")
+  let script = "#!/bin/sh\nexec \"\{compiler}\" -g -fsanitize=address -fno-omit-frame-pointer \"$@\"\n"
+  @fs.write_text(wrapper, script, create_mode=CreateOrTruncate)
+  @fs.chmod(wrapper, 0o755)
+  wrapper
+}
+
+///|
+fn main {
+  let cmd = @argparse.Command(
+    "test.mbtx",
+    about="Run MoonBit tests, optionally with AddressSanitizer enabled",
+    flags=[
+      @argparse.FlagArg(
+        "asan",
+        long="asan",
+        action=SetTrue,
+        about="Run tests with AddressSanitizer enabled",
+      ),
+      @argparse.FlagArg(
+        "verbose",
+        short='v',
+        long="verbose",
+        action=SetTrue,
+        about="Pass -v to moon test",
+      ),
+    ],
+    options=[
+      @argparse.OptionArg(
+        "target",
+        long="target",
+        default_values=["native"],
+        about="MoonBit compilation target",
+      ),
+    ],
+  )
+  let matches = match cmd.parse_outcome(argv=@env.args()[1:]) {
+    Parsed(m) => m
+    Help(text) => {
+      println(text)
+      return
+    }
+    Version(text) => {
+      println(text)
+      return
+    }
+    Failed(err) => {
+      @stdio.stderr.text.write("\{err}\n")
+      @env.exit(2)
+    }
+  }
+
+  let asan = matches.flags.get("asan").unwrap_or(false)
+  let verbose = matches.flags.get("verbose").unwrap_or(false)
+  let target = match matches.values.get("target") {
+    Some([v, ..]) => v
+    _ => "native"
+  }
+
+  let repo = find_repo_root()
+  let moon_pkg = join_path(join_path(repo, "src"), "moon.pkg")
+  let temp_dir = join_path(join_path(repo, "_build"), "script-test")
+  @fs.mkdir(temp_dir, recursive=true, allow_existing=true)
+
+  let mut restore : String? = None
+  let test_args : Array[String] = ["test", "--target", target]
+  if verbose {
+    test_args.push("-v")
+  }
+  let extra_env : Map[String, String] = Map([])
+
+  defer (if restore is Some(original) {
+    @async.protect_from_cancel(() => {
+      @fs.write_text(moon_pkg, original, create_mode=CreateOrTruncate) catch {
+        _ => ()
+      }
+    })
+  })
+
+  if asan {
+    let darwin = is_darwin()
+    let compiler = find_clang(darwin)
+    restore = Some(patch_native_link(moon_pkg, compiler))
+    let wrapper = write_asan_wrapper(compiler, temp_dir)
+    extra_env["MOON_CC"] = wrapper
+    extra_env["MOON_AR"] = which("ar").unwrap_or("/usr/bin/ar")
+    extra_env["ASAN_OPTIONS"] = "detect_leaks=0"
+    if darwin {
+      if find_darwin_asan_runtime(compiler) is Some(runtime) {
+        extra_env["DYLD_INSERT_LIBRARIES"] = runtime
+      }
+    }
+  }
+  let res = @process.run(
+    "moon",
+    test_args,
+    cwd=repo,
+    extra_env~,
+    inherit_env=true,
+    stdin=Inherit,
+    stdout=Inherit,
+    stderr=Inherit,
+    accepted_exit_code=_ => true,
+  )
+  if restore is Some(original) {
+    @fs.write_text(moon_pkg, original, create_mode=CreateOrTruncate)
+    restore = None
+  }
+  if res.exit_code != 0 {
+    @env.exit(res.exit_code)
+  }
+}

@@ -21,7 +21,7 @@ while `part_mesh_dual` expects element weights of length `ne`.
 Generate vendored C sources:
 
 ```bash
-python3 scripts/prepare.py
+moon run --target native scripts/prepare.mbtx
 ```
 
 Validate:
@@ -29,7 +29,7 @@ Validate:
 ```bash
 moon check --target native
 moon test --target native
-python3 scripts/test.py --asan
+moon run --target native scripts/test.mbtx -- --asan
 moon fmt
 moon info --target native
 ```
